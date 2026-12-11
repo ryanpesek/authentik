@@ -2,11 +2,12 @@
 
 from typing import Any
 
-from django.http import Http404
+from django.http import Http404, HttpRequest, HttpResponse
 from django.urls import reverse
 from django.views.generic import RedirectView
 from structlog.stdlib import get_logger
 
+from authentik.core.sources.flow_manager import activate_pending_source_flow
 from authentik.flows.planner import PLAN_CONTEXT_PENDING_USER, FlowPlan
 from authentik.flows.stage import PLAN_CONTEXT_PENDING_USER_IDENTIFIER
 from authentik.flows.views.executor import SESSION_KEY_PLAN
@@ -21,6 +22,10 @@ class OAuthRedirect(OAuthClientMixin, RedirectView):
 
     permanent = False
     params = None
+
+    def get(self, request: HttpRequest, *args, **kwargs) -> HttpResponse:
+        activate_pending_source_flow(request)
+        return super().get(request, *args, **kwargs)
 
     def get_additional_parameters(self, source: OAuthSource) -> dict[str, Any]:
         "Return additional redirect parameters for this source."

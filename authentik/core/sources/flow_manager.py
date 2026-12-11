@@ -8,6 +8,7 @@ from django.db import IntegrityError, transaction
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import redirect
 from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext as _
 from structlog.stdlib import get_logger
 
@@ -35,10 +36,12 @@ from authentik.flows.planner import (
     PLAN_CONTEXT_SOURCE,
     PLAN_CONTEXT_SSO,
     PLAN_CONTEXT_USER_SWITCH_ADD_USER,
+    FlowPlan,
     FlowPlanner,
 )
 from authentik.flows.stage import StageView
 from authentik.flows.views.executor import NEXT_ARG_NAME, SESSION_KEY_GET
+from authentik.lib.generators import generate_id
 from authentik.lib.tracing import TracingIgnoredException
 from authentik.lib.views import bad_request_message
 from authentik.policies.denied import AccessDeniedResponse
@@ -56,6 +59,10 @@ PLAN_CONTEXT_SOURCE_MATCH_FAILURE_CONFIG = "goauthentik.io/core/sources/match_fa
 SESSION_KEY_SOURCE_FLOW_STAGES = "authentik/flows/source_flow_stages"
 SESSION_KEY_SOURCE_FLOW_CONTEXT = "authentik/flows/source_flow_context"
 SESSION_KEY_OVERRIDE_FLOW_TOKEN = "authentik/flows/source_override_flow_token"  # nosec
+SESSION_KEY_SOURCE_FLOW_PENDING = "authentik/flows/source_flow_pending"
+# Query parameter of a source's login view, which selects a pending source flow
+QS_SOURCE_FLOW = "ak_source_flow"
+SOURCE_FLOW_PENDING_MAX = 10
 
 
 def clear_source_flow_session(request: HttpRequest) -> None:
@@ -66,6 +73,88 @@ def clear_source_flow_session(request: HttpRequest) -> None:
         SESSION_KEY_SOURCE_FLOW_STAGES,
     ):
         request.session.pop(key, None)
+    pending: dict[str, dict[str, Any]] = request.session.pop(SESSION_KEY_SOURCE_FLOW_PENDING, {})
+    if pending:
+        FlowToken.objects.filter(pk__in=[entry["token"] for entry in pending.values()]).delete()
+
+
+def set_source_flow_session(
+    request: HttpRequest, token: FlowToken, stages: list[Stage], context: dict[str, Any]
+) -> None:
+    """Set the flow that the source's flow returns to"""
+    request.session[SESSION_KEY_OVERRIDE_FLOW_TOKEN] = token
+    request.session[SESSION_KEY_SOURCE_FLOW_STAGES] = stages
+    request.session[SESSION_KEY_SOURCE_FLOW_CONTEXT] = context
+
+
+def add_pending_source_flow(
+    request: HttpRequest, token: FlowToken, stages: list[Stage], context: dict[str, Any]
+) -> str:
+    """Remember a flow that the source's flow can return to, and return its ID, which the
+    source's login view selects it with (see `activate_pending_source_flow`). Each tab of a
+    browser that sends the user to the source has its own, and the login that the user
+    completes returns to the flow of the tab that started it."""
+    pending: dict[str, dict[str, Any]] = request.session.get(SESSION_KEY_SOURCE_FLOW_PENDING, {})
+    pending_id = generate_id()
+    pending[pending_id] = {"token": token.pk, "stages": stages, "context": context}
+    while len(pending) > SOURCE_FLOW_PENDING_MAX:
+        evicted = pending.pop(next(iter(pending)))
+        FlowToken.objects.filter(pk=evicted["token"]).delete()
+    request.session[SESSION_KEY_SOURCE_FLOW_PENDING] = pending
+    return pending_id
+
+
+def has_pending_source_flow(request: HttpRequest) -> bool:
+    """Check if the session's override flow token is valid and one of its pending flows"""
+    token: FlowToken | None = request.session.get(SESSION_KEY_OVERRIDE_FLOW_TOKEN)
+    if not token:
+        return False
+    pending: dict[str, dict[str, Any]] = request.session.get(SESSION_KEY_SOURCE_FLOW_PENDING, {})
+    if token.pk not in [entry["token"] for entry in pending.values()]:
+        return False
+    return FlowToken.filter_not_expired(pk=token.pk).exists()
+
+
+def activate_pending_source_flow(request: HttpRequest) -> None:
+    """Called by a source's login view. When its query selects one of the session's pending
+    flows, return to that flow after the source's flow. Other requests are unchanged."""
+    pending_id = request.GET.get(QS_SOURCE_FLOW)
+    if not pending_id:
+        return
+    pending: dict[str, dict[str, Any]] = request.session.get(SESSION_KEY_SOURCE_FLOW_PENDING, {})
+    entry = pending.get(pending_id)
+    if not entry:
+        LOGGER.debug("Ignoring unknown pending source flow")
+        return
+    token = FlowToken.filter_not_expired(pk=entry["token"]).first()
+    if not token:
+        LOGGER.debug("Ignoring expired pending source flow")
+        return
+    set_source_flow_session(request, token, entry["stages"], entry["context"])
+
+
+def get_final_redirect(request: HttpRequest) -> str:
+    """The session's `next`, unless it's missing or points to another site, in which case
+    the flow executor's own default"""
+    next_url = request.session.get(SESSION_KEY_GET, {}).get(NEXT_ARG_NAME)
+    if not next_url:
+        return "authentik_core:root-redirect"
+    if url_has_allowed_host_and_scheme(
+        next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
+    ):
+        return next_url
+    LOGGER.warning("Ignoring unsafe next URL", next_url=next_url)
+    return "authentik_core:root-redirect"
+
+
+def restore_context(plan: FlowPlan, context: dict[str, Any]) -> None:
+    """Add context to a plan that a source stage resumes, keeping the plan's final redirect.
+    The context's redirect comes from the session's `next`, which another tab of the same
+    browser may have changed while the user was at the source."""
+    redirect_url = plan.context.get(PLAN_CONTEXT_REDIRECT)
+    plan.context.update(context)
+    if redirect_url:
+        plan.context[PLAN_CONTEXT_REDIRECT] = redirect_url
 
 
 @dataclass(frozen=True)
@@ -340,7 +429,7 @@ class SourceFlowManager:
                 )
                 plan = token.plan
                 plan.context[PLAN_CONTEXT_IS_RESTORED] = token
-                plan.context.update(flow_context)
+                restore_context(plan, flow_context)
                 for stage in self.get_stages_to_append(flow):
                     plan.append_stage(stage)
                 if stages:
