@@ -35,6 +35,7 @@ from authentik.flows.planner import (
     PLAN_CONTEXT_SOURCE,
     PLAN_CONTEXT_SSO,
     PLAN_CONTEXT_USER_SWITCH_ADD_USER,
+    FlowPlan,
     FlowPlanner,
 )
 from authentik.flows.stage import StageView
@@ -66,6 +67,16 @@ def clear_source_flow_session(request: HttpRequest) -> None:
         SESSION_KEY_SOURCE_FLOW_STAGES,
     ):
         request.session.pop(key, None)
+
+
+def restore_context(plan: FlowPlan, context: dict[str, Any]) -> None:
+    """Add context to a plan that a source stage resumes, keeping the plan's final redirect.
+    The context's redirect comes from the session's `next`, which another tab of the same
+    browser may have changed while the user was at the source."""
+    redirect_url = plan.context.get(PLAN_CONTEXT_REDIRECT)
+    plan.context.update(context)
+    if redirect_url:
+        plan.context[PLAN_CONTEXT_REDIRECT] = redirect_url
 
 
 @dataclass(frozen=True)
@@ -340,7 +351,7 @@ class SourceFlowManager:
                 )
                 plan = token.plan
                 plan.context[PLAN_CONTEXT_IS_RESTORED] = token
-                plan.context.update(flow_context)
+                restore_context(plan, flow_context)
                 for stage in self.get_stages_to_append(flow):
                     plan.append_stage(stage)
                 if stages:

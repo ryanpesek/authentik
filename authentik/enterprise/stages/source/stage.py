@@ -17,14 +17,21 @@ from authentik.core.sources.flow_manager import (
     SESSION_KEY_SOURCE_FLOW_STAGES,
     MatchFailureConfig,
     clear_source_flow_session,
+    restore_context,
 )
 from authentik.core.types import UILoginButton
 from authentik.enterprise.stages.source.models import SourceStage
 from authentik.flows.challenge import Challenge, ChallengeResponse, HttpChallengeResponse
 from authentik.flows.models import FlowToken, in_memory_stage
-from authentik.flows.planner import PLAN_CONTEXT_IS_REDIRECTED, PLAN_CONTEXT_IS_RESTORED
+from authentik.flows.planner import (
+    PLAN_CONTEXT_IS_REDIRECTED,
+    PLAN_CONTEXT_IS_RESTORED,
+    PLAN_CONTEXT_REDIRECT,
+)
 from authentik.flows.stage import ChallengeStageView, StageView
+from authentik.flows.views.executor import NEXT_ARG_NAME, SESSION_KEY_GET
 from authentik.lib.utils.time import timedelta_from_string
+from authentik.lib.utils.urls import is_url_absolute
 
 PLAN_CONTEXT_RESUME_TOKEN = "resume_token"  # nosec
 
@@ -67,6 +74,7 @@ class SourceStageView(ChallengeStageView):
                     stage_pk=str(current_stage.pk),
                 )
             )
+        self.keep_redirect()
         resume_token = self.create_flow_token()
         self.request.session[SESSION_KEY_OVERRIDE_FLOW_TOKEN] = resume_token
         self.request.session[SESSION_KEY_SOURCE_FLOW_STAGES] = [in_memory_stage(SourceStageFinal)]
@@ -74,6 +82,18 @@ class SourceStageView(ChallengeStageView):
             PLAN_CONTEXT_IS_REDIRECTED: self.executor.flow,
         }
         return self.login_button.challenge
+
+    def keep_redirect(self) -> None:
+        """Keep the flow's `next` in its plan, which the resume token saves. The source's
+        callback doesn't carry the flow's query, and the session's `next` is that of the last
+        flow executor request from any tab of the same browser, so a tab that starts a flow
+        while the user is at the source would otherwise receive this flow's final redirect.
+        The first tab to reach this stage keeps its `next`, like the plan it shares."""
+        if PLAN_CONTEXT_REDIRECT in self.executor.plan.context:
+            return
+        next_url = self.request.session.get(SESSION_KEY_GET, {}).get(NEXT_ARG_NAME)
+        if next_url and not is_url_absolute(next_url):
+            self.executor.plan.context[PLAN_CONTEXT_REDIRECT] = next_url
 
     def create_flow_token(self) -> FlowToken:
         """Save the current flow state in a token that can be used to resume this flow"""
@@ -126,7 +146,7 @@ class SourceStageFinal(StageView):
             return self.executor.stage_invalid("Flow token is invalid or expired")
         self.logger.info("Replacing source flow with overridden flow", flow=token.flow.slug)
         plan = token.plan
-        plan.context.update(self.executor.plan.context)
+        restore_context(plan, self.executor.plan.context)
         plan.context.pop(PLAN_CONTEXT_SOURCE_MATCH_FAILURE_CONFIG, None)
         plan.context[PLAN_CONTEXT_IS_RESTORED] = token
         response = plan.to_redirect(self.request, token.flow)
